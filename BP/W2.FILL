@@ -1,0 +1,203 @@
+*-----------------------------------------------------------------------
+* W2.FILL -- Populate an IRS Form W-2 PDF for one employee
+*
+* Reads identity and YTD wage/tax accumulators from Unidata files,
+* builds a JSON field map, and hands it to the in-process Python
+* function w2_fill.fill_w2() which renders the filled PDF.
+*
+* Usage (TCL):  RUN BP W2.FILL <employee-id> [<tax-year>]
+*               If tax-year is omitted, the current calendar year is used.
+*-----------------------------------------------------------------------
+
+      EQU AM    TO CHAR(254)
+      EQU VM    TO CHAR(253)
+      EQU TRUE  TO 1
+      EQU FALSE TO 0
+
+      PROG.NAME    = 'W2.FILL'
+      ROOT         = '/home/user/SCR'
+      TEMPLATE.PDF = ROOT : '/forms/fw2_template.pdf'
+      OUT.DIR      = ROOT : '/out'
+
+*-- Arguments ----------------------------------------------------------
+      EMP.ID   = TRIM(FIELD(@SENTENCE, ' ', 3))
+      TAX.YEAR = TRIM(FIELD(@SENTENCE, ' ', 4))
+      IF EMP.ID = '' THEN
+         PRINT 'Employee ID / SSN: ': :
+         INPUT EMP.ID
+         EMP.ID = TRIM(EMP.ID)
+      END
+      IF EMP.ID = '' THEN
+         PRINT PROG.NAME:': no employee ID supplied'
+         STOP 200
+      END
+      IF TAX.YEAR = '' THEN TAX.YEAR = OCONV(DATE(), 'DY')
+
+*-- Open files ---------------------------------------------------------
+      OPEN '', 'EMPLOYEE'    TO EMP.F    ELSE GOSUB OPEN.FAIL
+      OPEN '', 'YTD.WAGES'   TO YTD.F    ELSE GOSUB OPEN.FAIL
+      OPEN '', 'CONTROL'     TO CTL.F    ELSE GOSUB OPEN.FAIL
+
+*-- Read records -------------------------------------------------------
+      READ EMP FROM EMP.F, EMP.ID ELSE
+         PRINT PROG.NAME:': no EMPLOYEE record for ':EMP.ID
+         STOP 201
+      END
+
+      YTD.KEY = EMP.ID : '*' : TAX.YEAR
+      READ YTD FROM YTD.F, YTD.KEY ELSE
+         PRINT PROG.NAME:': no YTD.WAGES record for ':YTD.KEY
+         STOP 202
+      END
+
+      READ EMPLR FROM CTL.F, 'W2.EMPLOYER' ELSE
+         PRINT PROG.NAME:': no CONTROL record W2.EMPLOYER'
+         STOP 203
+      END
+
+*-- Extract fields -----------------------------------------------------
+      EMP.NAME = EMP<1>
+      EMP.SSN  = EMP<2>
+      EMP.ADDR = EMP<3>
+      EMP.CSZ  = EMP<4>
+
+      EMPLR.EIN  = EMPLR<1>
+      EMPLR.NAME = EMPLR<2>
+      EMPLR.ADDR = EMPLR<3>
+      EMPLR.CSZ  = EMPLR<4>
+      CTRL.NUM   = EMPLR<5>
+
+      BOX1  = YTD<1>   ;* wages, tips, other comp
+      BOX2  = YTD<2>   ;* federal income tax withheld
+      BOX3  = YTD<3>   ;* social security wages
+      BOX4  = YTD<4>   ;* social security tax withheld
+      BOX5  = YTD<5>   ;* medicare wages and tips
+      BOX6  = YTD<6>   ;* medicare tax withheld
+      BOX7  = YTD<7>   ;* social security tips
+      BOX8  = YTD<8>   ;* allocated tips
+      BOX10 = YTD<10>  ;* dependent care benefits
+      BOX11 = YTD<11>  ;* nonqualified plans
+
+*   Box 12: up to four code/amount pairs in attr 12 / 13 (multivalued)
+      BOX12.CODES = YTD<12>
+      BOX12.AMTS  = YTD<13>
+
+*   Box 13 checkboxes: statutory / retirement / third-party sick
+      BOX13.STAT = YTD<14>
+      BOX13.RET  = YTD<15>
+      BOX13.SICK = YTD<16>
+
+*   Box 14: multivalued label/amount pairs
+      BOX14.LBLS = YTD<17>
+      BOX14.AMTS = YTD<18>
+
+*-- Build JSON ---------------------------------------------------------
+      JSON = '{'
+      JKEY = 'emp_name'    ; JVAL = EMP.NAME    ; GOSUB EMIT.STR
+      JKEY = 'emp_ssn'     ; JVAL = EMP.SSN     ; GOSUB EMIT.STR
+      JKEY = 'emp_address' ; JVAL = EMP.ADDR    ; GOSUB EMIT.STR
+      JKEY = 'emp_csz'     ; JVAL = EMP.CSZ     ; GOSUB EMIT.STR
+      JKEY = 'emplr_ein'   ; JVAL = EMPLR.EIN   ; GOSUB EMIT.STR
+      JKEY = 'emplr_name'  ; JVAL = EMPLR.NAME  ; GOSUB EMIT.STR
+      JKEY = 'emplr_addr'  ; JVAL = EMPLR.ADDR  ; GOSUB EMIT.STR
+      JKEY = 'emplr_csz'   ; JVAL = EMPLR.CSZ   ; GOSUB EMIT.STR
+      JKEY = 'control_num' ; JVAL = CTRL.NUM    ; GOSUB EMIT.STR
+      JKEY = 'tax_year'    ; JVAL = TAX.YEAR    ; GOSUB EMIT.STR
+
+      JKEY = 'box1'  ; JVAL = BOX1  ; GOSUB EMIT.NUM
+      JKEY = 'box2'  ; JVAL = BOX2  ; GOSUB EMIT.NUM
+      JKEY = 'box3'  ; JVAL = BOX3  ; GOSUB EMIT.NUM
+      JKEY = 'box4'  ; JVAL = BOX4  ; GOSUB EMIT.NUM
+      JKEY = 'box5'  ; JVAL = BOX5  ; GOSUB EMIT.NUM
+      JKEY = 'box6'  ; JVAL = BOX6  ; GOSUB EMIT.NUM
+      JKEY = 'box7'  ; JVAL = BOX7  ; GOSUB EMIT.NUM
+      JKEY = 'box8'  ; JVAL = BOX8  ; GOSUB EMIT.NUM
+      JKEY = 'box10' ; JVAL = BOX10 ; GOSUB EMIT.NUM
+      JKEY = 'box11' ; JVAL = BOX11 ; GOSUB EMIT.NUM
+
+*   Box 12 a..d
+      LABELS = 'a':VM:'b':VM:'c':VM:'d'
+      FOR I = 1 TO 4
+         SFX = LABELS<1,I>
+         CODE = TRIM(BOX12.CODES<1,I>)
+         AMT  = TRIM(BOX12.AMTS<1,I>)
+         JKEY = 'box12':SFX:'_code' ; JVAL = CODE ; GOSUB EMIT.STR
+         JKEY = 'box12':SFX:'_amt'  ; JVAL = AMT  ; GOSUB EMIT.NUM
+      NEXT I
+
+*   Box 13 checkboxes
+      JKEY = 'box13_statutory'  ; JVAL = BOX13.STAT ; GOSUB EMIT.BOOL
+      JKEY = 'box13_retirement' ; JVAL = BOX13.RET  ; GOSUB EMIT.BOOL
+      JKEY = 'box13_sick_pay'   ; JVAL = BOX13.SICK ; GOSUB EMIT.BOOL
+
+*   Box 14: up to four label/amount pairs
+      FOR I = 1 TO 4
+         LBL = TRIM(BOX14.LBLS<1,I>)
+         AMT = TRIM(BOX14.AMTS<1,I>)
+         JKEY = 'box14_':I:'_label' ; JVAL = LBL ; GOSUB EMIT.STR
+         JKEY = 'box14_':I:'_amt'   ; JVAL = AMT ; GOSUB EMIT.NUM
+      NEXT I
+
+      IF JSON[LEN(JSON), 1] = ',' THEN JSON = JSON[1, LEN(JSON) - 1]
+      JSON := '}'
+
+*   Python side (os.makedirs) creates the output directory if needed.
+      OUT.PDF = OUT.DIR : '/W2_' : EMP.ID : '_' : TAX.YEAR : '.pdf'
+
+*-- Call Python in-process --------------------------------------------
+      CALL !PyImport('w2_fill')
+      STATUS = PyCallFunction('w2_fill', 'fill_w2', JSON, TEMPLATE.PDF, OUT.PDF)
+
+      BEGIN CASE
+         CASE STATUS = 'OK'
+            PRINT 'W-2 written to ':OUT.PDF
+         CASE STATUS[1,4] = 'ERR:'
+            PRINT PROG.NAME:': ':STATUS
+            STOP 201
+         CASE 1
+            PRINT PROG.NAME:': unexpected Python return: ':STATUS
+            STOP 201
+      END CASE
+
+      STOP
+
+*-----------------------------------------------------------------------
+OPEN.FAIL:
+      PRINT PROG.NAME:': unable to open required file'
+      STOP 210
+RETURN
+
+*-- EMIT.STR: append "key":"escaped value", to JSON -------------------
+EMIT.STR:
+      ESC = ''
+      FOR K = 1 TO LEN(JVAL)
+         CH = JVAL[K, 1]
+         BEGIN CASE
+            CASE CH = '"' ; ESC := '\"'
+            CASE CH = '\' ; ESC := '\\'
+            CASE CH = CHAR(10) ; ESC := '\n'
+            CASE CH = CHAR(13) ; ESC := '\r'
+            CASE CH = CHAR(9)  ; ESC := '\t'
+            CASE 1 ; ESC := CH
+         END CASE
+      NEXT K
+      JSON := '"':JKEY:'":"':ESC:'",'
+RETURN
+
+*-- EMIT.NUM: append "key":<numeric>, (0 if empty) --------------------
+EMIT.NUM:
+      NUM = TRIM(JVAL)
+      IF NUM = '' THEN NUM = '0'
+      JSON := '"':JKEY:'":':NUM:','
+RETURN
+
+*-- EMIT.BOOL: append "key":true|false, -------------------------------
+EMIT.BOOL:
+      IF JVAL = '1' OR UPCASE(JVAL) = 'Y' OR UPCASE(JVAL) = 'TRUE' THEN
+         JSON := '"':JKEY:'":true,'
+      END ELSE
+         JSON := '"':JKEY:'":false,'
+      END
+RETURN
+
+      END
